@@ -1,4 +1,4 @@
-#set $graphMenuItems = [{'view': 'live', 'text': 'Live'}, {'view': 'day', 'text': 'Day'}, {'view': 'week', 'text': 'Week'}, {'view': 'month', 'text': 'Month'}, {'view': 'year', 'text': 'Year'}]
+#set $graphMenuItems = [{'view': 'live', 'text': 'Live'}, {'view': 'day', 'text': 'Day'}, {'view': 'week', 'text': 'Week'}, {'view': 'month', 'text': 'Month'}, {'view': 'year', 'text': 'Year'}, {'view': 'almanac', 'text': 'Almanac'}]
 #set $onIndexPage = 'index.html' in $filename
 <section id="menu"></section>
 <p id="graphMenu" class="my-1 mt-md-0">

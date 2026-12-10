@@ -43,6 +43,7 @@ class BootstrapInstaller(setup.ExtensionInstaller):
              'skins/Bootstrap/rain.html.inc',
              'skins/Bootstrap/snowdepth.html.inc',
              'skins/Bootstrap/stationInfo.json.inc',
+             'skins/Bootstrap/almanac.html.tmpl',
              'skins/Bootstrap/skin.conf']),
            ('skins/Bootstrap/NOAA',
             ['skins/Bootstrap/NOAA/NOAA-YYYY.txt.tmpl',
@@ -138,8 +139,8 @@ class BootstrapInstaller(setup.ExtensionInstaller):
                     'Bootstrap': {
                         'skin':'Bootstrap',
                         'enable':'true',
-                        'lang':'en',
-                        'HTML_ROOT':'Bootstrap'}}},
+                        'lang':'no',
+                        'HTML_ROOT':'bootstrap'}}},
             files=files)
 
         print("")
@@ -157,8 +158,8 @@ class BootstrapInstaller(setup.ExtensionInstaller):
         print("   https://www.weewx.com/docs/5.1/custom/localization/")
 
         print("")
-        print("Default location for HTML files is public_html/Bootstrap")
-        print("*** POINT YOUR BROWSER TO: public_html/Bootstrap/index.html ***")
+        print("Default location for HTML and image files is public_html/bootstrap")
+        print("*** POINT YOUR BROWSER TO: public_html/bootstrap/index.html ***")
         print("")
         print("Day/week/month/year charts are built from the archive by a background worker;")
         print("after an upgrade, old day.html/week.html/month.html/year.html and *.png files")
