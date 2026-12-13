@@ -4,6 +4,15 @@
 <!-- Menu navbar -->
 <body>
 #include "nav.html.inc"
+#import time
+#set $today_daylight = $almanac.sunset.raw - $almanac.sunrise.raw
+#set $yesterday_ts = $current.dateTime.raw - 86400
+#set $yesterday_almanac = $almanac(almanac_time=$yesterday_ts)
+#set $yesterday_daylight = $yesterday_almanac.sunset.raw - $yesterday_almanac.sunrise.raw
+#set $diff = $today_daylight - $yesterday_daylight
+#set $diff_abs = abs($diff)
+#set $diff_min = int($diff_abs // 60)
+#set $diff_sec = int($diff_abs % 60)
 <!-- Main container -->
 <div class="container-fluid">
     <div class="row">
@@ -88,6 +97,14 @@
                                                 </tr>
                                             #end if
                                             <tr>
+                                                <th scope="row">$gettext("DayLight")</th>
+                                                #if $diff > 0
+                                                  <td>$gettext("Is") ${diff_min}m ${diff_sec}s $gettext("longer than yesterday")</td>
+                                                #elif $diff < 0
+                                                  <td>$gettext("Is") ${diff_min}m ${diff_sec}s $gettext("shorter than yesterday")</td>
+                                                #else
+                                                  <td>$gettext("Same length as yesterday")</td>
+                                                #end if
                                                 <th scope="row">&nbsp;</th>
                                                 <td>&nbsp;</td>
                                             </tr>
