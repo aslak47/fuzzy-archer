@@ -1,4 +1,4 @@
-#set $graphMenuItems = [{'href': 'index.html', 'text': 'Live'}, {'href': 'day.html', 'text': '24 Hours'}, {'href': 'week.html', 'text': 'Week'}, {'href': 'month.html', 'text': 'Month'}, {'href': 'year.html', 'text': 'Year'}, {'href': 'almanac.html', 'text': 'Almanac'}]
+#set $graphMenuItems = [{'href': 'index.html', 'text': 'Live'}, {'href': 'day.html', 'text': '24 Hours'}, {'href': 'week.html', 'text': 'Week'}, {'href': 'month.html', 'text': 'Month'}, {'href': 'year.html', 'text': 'Year'}]
 <section id="menu"></section>
 <p id="graphMenu" class="my-1 mt-md-0">
     #for $graphMenuItem in $graphMenuItems
