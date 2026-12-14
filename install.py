@@ -158,8 +158,8 @@ class BootstrapInstaller(setup.ExtensionInstaller):
         print("   https://www.weewx.com/docs/5.1/custom/localization/")
 
         print("")
-        print("Default location for HTML and image files is public_html/bootstrap")
-        print("*** POINT YOUR BROWSER TO: public_html/bootstrap/index.html ***")
+        print("Default location for HTML files is public_html/Bootstrap")
+        print("*** POINT YOUR BROWSER TO: public_html/Bootstrap/index.html ***")
         print("")
         print("Day/week/month/year charts are built from the archive by a background worker;")
         print("after an upgrade, old day.html/week.html/month.html/year.html and *.png files")
