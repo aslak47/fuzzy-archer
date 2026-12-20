@@ -43,6 +43,7 @@ class BootstrapInstaller(setup.ExtensionInstaller):
              'skins/Bootstrap/rain.html.inc',
              'skins/Bootstrap/snowdepth.html.inc',
              'skins/Bootstrap/stationInfo.json.inc',
+             'skins/Bootstrap/almanac.html.tmpl',
              'skins/Bootstrap/skin.conf']),
            ('skins/Bootstrap/NOAA',
             ['skins/Bootstrap/NOAA/NOAA-YYYY.txt.tmpl',
