@@ -1,4 +1,10 @@
 let maxOpacity = 255 * 0.55;
+let windRadarChart;
+let windRadarPinnedDirection = null;
+let windRadarTooltip;
+let windRadarData;
+let windRadarScaleLabels = [];
+
 function loadGauges() {
     let gaugePanel = document.getElementById("gaugePanel");
     if (gaugePanel !== null && gaugePanel !== undefined && window.getComputedStyle(gaugePanel).display === 'none') {
@@ -18,7 +24,7 @@ function loadGauges() {
         if (gaugeElement === null || gaugeElement === undefined) {
             continue;
         }
-        let gauge = echarts.init(gaugeElement, null, {
+        let gauge = echarts.init(gaugeElement, CHART_THEME, {
             locale: eChartsLocale
         });
         gauge.weewxData = weewxData.gauges[gaugeId];
@@ -26,7 +32,7 @@ function loadGauges() {
         gauge.weewxData.dataset = {
             weewxColumn: gaugeId
         };
-        gauge.weewxData.dataset.data = aggregate(JSON.parse(JSON.stringify(weewxData[gaugeId])), gauge.weewxData.aggregateInterval, gauge.weewxData.aggregateType, gauge.weewxData.decimals);
+        gauge.weewxData.dataset.data = getGaugeSeries(gauge.weewxData);
         gauges[documentGaugeId] = gauge;
         let colors = [];
         let gaugePitchPrecision = gauge.weewxData["gauge_pitch_precision"] === undefined ? 1 : gauge.weewxData["gauge_pitch_precision"];
@@ -75,7 +81,7 @@ function loadGauges() {
                 gaugeOption.series[1].endAngle = -270;
             }
             gaugeOption.series[0].axisLabel.distance = 10;
-            gaugeOption.series[0].axisLabel.fontSize = gauge.weewxData.labelFontSize === undefined ? 12 : gauge.weewxData.labelFontSize;
+            gaugeOption.series[0].axisLabel.fontSize = remPx(gauge.weewxData.labelFontSize, 12);
             gaugeOption.series[0].axisLabel.fontWeight = 'bold';
             gaugeOption.series[0].axisLabel.formatter = function (value) {
                 if (value === 0)
@@ -104,6 +110,269 @@ function loadGauges() {
         }
         gauge.setOption(gaugeOption);
     }
+    loadWindRadar();
+}
+
+/** Display value (target_unit of the gauge) of a database value of the gauge's Live observation. */
+function toGaugeUnit(gaugeConfig, value) {
+    let obs = LiveStore.observation(gaugeConfig.observation);
+    if (obs === undefined || value === null || value === undefined || !Number.isFinite(Number(value))) {
+        return null;
+    }
+    return LiveStore.convert(Number(value), obs.unit, gaugeConfig.target_unit);
+}
+
+/** Heat map data of a gauge: [[end (ms), display value], ...] of the shared Live observation. */
+function getGaugeSeries(gaugeConfig) {
+    return LiveStore.gaugeSeries(gaugeConfig.observation, {
+        aggregateInterval: gaugeConfig.aggregateInterval,
+        aggregateType: gaugeConfig.aggregateType,
+    }).map(function (point) {
+        return [point[0], toGaugeUnit(gaugeConfig, point[1])];
+    });
+}
+
+/** Updates the gauges of the given Live observations: heat map and needle (newest MQTT value). */
+function updateGauges(keys) {
+    for (let gaugeId of Object.keys(gauges)) {
+        let gauge = gauges[gaugeId];
+        if (gauge === undefined || gauge === null || keys.indexOf(gauge.weewxData.observation) < 0) {
+            continue;
+        }
+        let value = toGaugeUnit(gauge.weewxData, LiveStore.latest(gauge.weewxData.observation));
+        if (value === null) {
+            continue;
+        }
+        gauge.weewxData.dataset.data = getGaugeSeries(gauge.weewxData);
+        let option = gauge.getOption();
+        if (option.series[1] !== undefined) {
+            let valueSeries = option.series[0];
+            option.series[1].axisLine.lineStyle.color = getHeatColor(valueSeries.max, valueSeries.min, valueSeries.splitNumber, valueSeries.axisTick.splitNumber, gauge.weewxData.dataset.data);
+            gauge.setOption(option);
+        }
+        updateGaugeValue(value, gauge);
+    }
+    // some stations update windSpeed more often than gust: if the current speed > gust, only the gust needle
+    // follows the speed until the next gust value arrives
+    let speedGauge = gauges.windSpeedGauge;
+    let gustGauge = gauges.windGustGauge;
+    if (speedGauge !== undefined && gustGauge !== undefined && keys.indexOf(speedGauge.weewxData.observation) >= 0) {
+        let speed = speedGauge.getOption().series[0].data[0].value;
+        let gust = gustGauge.getOption().series[0].data[0].value;
+        if (Number.isFinite(Number(speed)) && (gust === null || gust === undefined || !Number.isFinite(Number(gust)) || Number(speed) > Number(gust))) {
+            updateGaugeValue(Number(speed), gustGauge);
+        }
+    }
+}
+
+function updateGaugeValue(newValue, gauge) {
+    let option = gauge.getOption();
+    option.series[0].pointer.show = true;
+    let currentValue = option.series[0].data[0].value;
+    if (gauge.isCircular !== undefined && gauge.isCircular && Math.abs(newValue - currentValue) > 180) {
+        let currentAnimationEasingUpdate = option.series[0].animationEasingUpdate;
+        let currentAnimationSetting = option.animation;
+        option.series[0].animationEasingUpdate = 'linear';
+        let toNorth = 360;
+        let fromNorth = 0;
+        if (currentValue < 180) {
+            toNorth = 0;
+            fromNorth = 360;
+        }
+        option.series[0].data[0].value = toNorth;
+        gauge.setOption(option);
+        option.animation = false;
+        option.series[0].data[0].value = fromNorth;
+        gauge.setOption(option);
+        option.animation = currentAnimationSetting;
+        option.series[0].animationEasingUpdate = currentAnimationEasingUpdate;
+        option.series[0].data[0].value = newValue;
+        gauge.setOption(option);
+    } else {
+        option.series[0].data[0].value = newValue;
+    }
+    gauge.setOption(option);
+}
+
+function isWindRadarEnabled() {
+    let enabled = weewxData && weewxData.gauges && weewxData.gauges.wind_radar &&
+        weewxData.gauges.wind_radar.enabled;
+    return enabled !== undefined && enabled !== null && String(enabled).toLowerCase() === "true";
+}
+
+function loadWindRadar() {
+    let element = document.getElementById("windRadarChart");
+    if (!isWindRadarEnabled() || element === null || element === undefined) {
+        if (windRadarChart !== undefined) {
+            windRadarChart.dispose();
+            windRadarChart = undefined;
+        }
+        if (windRadarTooltip !== undefined) {
+            windRadarTooltip.remove();
+            windRadarTooltip = undefined;
+        }
+        windRadarPinnedDirection = null;
+        return;
+    }
+
+    if (windRadarChart === undefined) {
+        windRadarChart = echarts.init(element, CHART_THEME, {locale: eChartsLocale});
+        windRadarTooltip = document.createElement("div");
+        windRadarTooltip.className = "windRadarTooltip";
+        windRadarTooltip.setAttribute("role", "tooltip");
+        windRadarTooltip.setAttribute("aria-live", "polite");
+        element.appendChild(windRadarTooltip);
+        windRadarScaleLabels = [];
+        for (let i = 0; i < 4; i++) {
+            let label = document.createElement("div");
+            label.className = "windRadarScaleLabel";
+            label.setAttribute("aria-hidden", "true");
+            element.appendChild(label);
+            windRadarScaleLabels.push(label);
+        }
+
+        windRadarChart.getZr().on("mousemove", function (event) {
+            if (windRadarPinnedDirection !== null) {
+                return;
+            }
+            let direction = getWindRadarDirectionAtEvent(event);
+            element.style.cursor = direction === null ? "" : "pointer";
+            showWindRadarTooltip(direction, event);
+        });
+        windRadarChart.getZr().on("click", function (event) {
+            let direction = getWindRadarDirectionAtEvent(event);
+            windRadarPinnedDirection = direction;
+            element.style.cursor = direction === null ? "" : "pointer";
+            showWindRadarTooltip(direction, event);
+        });
+        windRadarChart.getZr().on("globalout", function () {
+            if (windRadarPinnedDirection === null) {
+                element.style.cursor = "";
+                showWindRadarTooltip(null);
+            }
+        });
+    }
+    updateWindRadar();
+}
+
+function getWindRadarDirectionAtEvent(event) {
+    let x = Number(event.offsetX);
+    let y = Number(event.offsetY);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return null;
+    }
+    return WindRadarCore.directionIndexAtPoint(
+        x, y, windRadarChart.getWidth(), windRadarChart.getHeight());
+}
+
+function showWindRadarTooltip(directionIndex, event) {
+    if (windRadarTooltip === undefined) {
+        return;
+    }
+    if (directionIndex === null || directionIndex === undefined) {
+        windRadarTooltip.style.display = "none";
+        return;
+    }
+    let labels = getWindRadarDirectionLabels();
+    let speedConfig = weewxData.gauges.windSpeed || {};
+    let gustConfig = weewxData.gauges.windGust || {};
+    let decimals = Number.isInteger(Number(speedConfig.decimals)) ? Number(speedConfig.decimals) : 1;
+    let unit = weewxData.units.Labels[speedConfig.target_unit] || "";
+    if (windRadarData === undefined) {
+        updateWindRadar();
+    }
+    let heading = document.createElement("div");
+    heading.className = "windRadarTooltipHeading";
+    heading.textContent = labels[directionIndex];
+    let rows = [
+        [speedConfig.gaugeName || weewxData.labels.Generic.windSpeed || "Wind speed", windRadarData.speed[directionIndex]],
+        [gustConfig.gaugeName || weewxData.labels.Generic.windGust || "Gust", windRadarData.gust[directionIndex]],
+    ];
+    while (windRadarTooltip.firstChild !== null) {
+        windRadarTooltip.removeChild(windRadarTooltip.firstChild);
+    }
+    windRadarTooltip.appendChild(heading);
+    for (let row of rows) {
+        let line = document.createElement("div");
+        line.textContent = decodeHtml(row[0]) + ": " + format(row[1], decimals) + getUnitString(row[1], unit);
+        windRadarTooltip.appendChild(line);
+    }
+    let x = Number(event && event.offsetX);
+    let y = Number(event && event.offsetY);
+    let width = windRadarChart.getWidth();
+    let height = windRadarChart.getHeight();
+    windRadarTooltip.style.display = "block";
+    windRadarTooltip.style.left = Math.max(0, Math.min(Number.isFinite(x) ? x + 12 : width / 2, width - windRadarTooltip.offsetWidth)) + "px";
+    windRadarTooltip.style.top = Math.max(0, Math.min(Number.isFinite(y) ? y + 12 : height / 2, height - windRadarTooltip.offsetHeight)) + "px";
+}
+
+function getWindRadarDirectionLabels() {
+    let configured = weewxData.units && weewxData.units.Ordinates && weewxData.units.Ordinates.directions;
+    return WindRadarCore.compassLabels(configured);
+}
+
+/** Archive records of the rolling window [[end (ms), display value], ...] of a wind radar observation. */
+function getWindRadarRows(observation) {
+    let gaugeConfig = weewxData.gauges[observation];
+    if (gaugeConfig === undefined || !gaugeConfig.observation) {
+        return [];
+    }
+    let rows = [];
+    for (let record of LiveStore.records(gaugeConfig.observation)) {
+        let value = toGaugeUnit(gaugeConfig, record[1]);
+        if (value !== null && Number.isFinite(Number(value))) {
+            rows.push([record[0], Number(value)]);
+        }
+    }
+    return rows;
+}
+
+function updateWindRadar() {
+    if (windRadarChart === undefined || !isWindRadarEnabled()) {
+        return;
+    }
+    windRadarData = WindRadarCore.calculate(
+        getWindRadarRows("windDir"),
+        getWindRadarRows("windSpeed"),
+        getWindRadarRows("windGust"));
+    let speedConfig = weewxData.gauges.windSpeed || {};
+    let gustConfig = weewxData.gauges.windGust || {};
+    let unit = weewxData.units.Labels[speedConfig.target_unit] || "";
+    let decimals = Number.isInteger(Number(speedConfig.decimals)) ? Number(speedConfig.decimals) : 1;
+    let speedName = speedConfig.gaugeName === undefined ?
+        (weewxData.labels.Generic.windSpeed || "Wind speed") : decodeHtml(speedConfig.gaugeName);
+    let gustName = gustConfig.gaugeName === undefined ?
+        (weewxData.labels.Generic.windGust || "Gust") : decodeHtml(gustConfig.gaugeName);
+    let radarConfig = weewxData.gauges.wind_radar || {};
+    let speedColor = radarConfig.wind_speed_color;
+    let gustColor = radarConfig.wind_gust_color;
+    windRadarChart.setOption(WindRadarCore.buildOption(windRadarData, {
+        speedName: speedName,
+        gustName: gustName,
+        speedColor: speedColor,
+        gustColor: gustColor,
+        directionLabels: getWindRadarDirectionLabels(),
+        unit: unit,
+        decimals: decimals,
+        format: function (value) { return format(value, decimals); },
+    }));
+    updateWindRadarScaleLabels(decimals);
+}
+
+function updateWindRadarScaleLabels(decimals) {
+    let width = windRadarChart.getWidth();
+    let height = windRadarChart.getHeight();
+    let centerX = width * 0.5;
+    let centerY = height * 0.48;
+    let radius = Math.min(width, height) / 2 * 0.65;
+    let step = windRadarData.axisMax / windRadarScaleLabels.length;
+    for (let index = 0; index < windRadarScaleLabels.length; index++) {
+        let value = step * (index + 1);
+        let label = windRadarScaleLabels[index];
+        label.textContent = format(value, decimals);
+        label.style.left = (centerX + 5) + "px";
+        label.style.top = (centerY - radius * (index + 1) / windRadarScaleLabels.length) + "px";
+    }
 }
 
 function parseBooleanDefaultTrue(value) {
@@ -128,11 +397,9 @@ function parseBoolean(value, defaultValue) {
 function getGaugeOption(name, min, max, splitNumber, axisTickSplitNumber, lineColor, unit, weewxData) {
     name = decodeHtml(name);
     let decimals = Number(weewxData.decimals);
-    let value = null;
+    let value = toGaugeUnit(weewxData, LiveStore.latest(weewxData.observation));
     let data = weewxData.dataset.data;
-    if (data === undefined || data.length < 1) {
-        value = null;
-    } else {
+    if (value === null && data !== undefined && data.length > 0) {
         let index = 1;
         while (value === null && index <= data.length) {
             value = data.slice(index++ * -1)[0][1];
@@ -142,7 +409,7 @@ function getGaugeOption(name, min, max, splitNumber, axisTickSplitNumber, lineCo
         }
     }
     let option = {
-        animation: weewxData.animation === undefined || !weewxData.animation.toLowerCase() === "false",
+        animation: parseBooleanDefaultTrue(weewxData.animation),
         animationDurationUpdate: 750,
         series: [{
             name: name,
@@ -181,7 +448,7 @@ function getGaugeOption(name, min, max, splitNumber, axisTickSplitNumber, lineCo
             },
             axisLabel: {
                 fontWeight: 'normal',
-                fontSize: weewxData.labelFontSize === undefined ? 8 : weewxData.labelFontSize,
+                fontSize: remPx(weewxData.labelFontSize, 8),
                 color: weewxData.labelColor === undefined ? '#777' : weewxData.labelColor,
                 formatter: function (value, index) {
                     return round(value, 1);
@@ -189,13 +456,13 @@ function getGaugeOption(name, min, max, splitNumber, axisTickSplitNumber, lineCo
             },
             title: {
                 fontWeight: 'normal',
-                fontSize: weewxData.titleFontSize === undefined ? 10 : weewxData.titleFontSize,
+                fontSize: remPx(weewxData.titleFontSize, 10),
                 color: weewxData.titleColor === undefined ? '#777' : weewxData.titleColor,
                 offsetCenter: ['0', '28%']
             },
             detail: {
                 fontWeight: 'bold',
-                fontSize: weewxData.detailFontSize === undefined ? 12 : weewxData.detailFontSize,
+                fontSize: remPx(weewxData.detailFontSize, 12),
                 color: weewxData.detailColor === undefined ? '#777' : weewxData.detailColor,
                 formatter: function (value) {
                     if (isNaN(value)) {
@@ -253,12 +520,16 @@ function getGaugeOption(name, min, max, splitNumber, axisTickSplitNumber, lineCo
     }
     return option;
 }
-$(window).on('resize', function () {
+window.addEventListener('resize', function () {
     for (let gaugeId of Object.keys(gauges)) {
         let gauge = gauges[gaugeId];
         if (gauge != null && gauge != undefined) {
             gauge.resize();
         }
+    }
+    if (windRadarChart !== undefined) {
+        windRadarChart.resize();
+        updateWindRadar();
     }
 });
 
