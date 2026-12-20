@@ -141,16 +141,20 @@ class MyXSearch(SearchList):
 
     def _obs_type_supported(self, table_key, obs_type, manager):
         """False (table skipped) if the database does not know obs_type, e.g. no lightning sensor column."""
-        try:
-            last = manager.last_timestamp or 0
-            weewx.xtypes.get_aggregate(obs_type, weeutil.weeutil.TimeSpan(last - 1, last), 'count', manager)
-            return True
-        except (weewx.UnknownType, weewx.UnknownAggregation) as e:
-            if table_key not in self.unsupported_tables:
-                self.unsupported_tables.add(table_key)
-                log.debug("%s: [HistoryReport][[%s]] skipped: obs_type '%s' is not in the database (%s)"
-                          % (os.path.basename(__file__), table_key, obs_type, e))
-            return False
+        last = manager.last_timestamp or 0
+        timespan = weeutil.weeutil.TimeSpan(last - 1, last)
+        # Derived types such as heatdeg/cooldeg/growdeg support 'not_null' but not 'count'
+        for probe in ('count', 'not_null'):
+            try:
+                weewx.xtypes.get_aggregate(obs_type, timespan, probe, manager)
+                return True
+            except (weewx.UnknownType, weewx.UnknownAggregation) as e:
+                error = e
+        if table_key not in self.unsupported_tables:
+            self.unsupported_tables.add(table_key)
+            log.debug("%s: [HistoryReport][[%s]] skipped: obs_type '%s' is not in the database (%s)"
+                      % (os.path.basename(__file__), table_key, obs_type, error))
+        return False
 
     def _table_stats(self, table_options, binding, all_stats, db_lookup):
         startdate = table_options.get('startdate')
@@ -337,7 +341,7 @@ class MyXSearch(SearchList):
         if aggregation:
             return self.getCount(obs_month, aggregate_type, threshold_value, threshold_units, obs_type)
         if unit_type is not None:
-            return converter.convert(getattr(obs_month, aggregate_type).value_t)
+            return converter.convert(self._period_value(obs_month, aggregate_type))
         log.error("Error in [HistoryReport][[%s]]: check units" % table_key)
         return None
 
@@ -345,7 +349,17 @@ class MyXSearch(SearchList):
                     obs_type, converter):
         if aggregation:
             return self.getCount(obs_year, aggregate_type, threshold_value, threshold_units, obs_type)
-        return converter.convert(getattr(obs_year, aggregate_type).value_t)
+        return converter.convert(self._period_value(obs_year, aggregate_type))
+
+    @staticmethod
+    def _period_value(obs_period, aggregate_type):
+        """Aggregate value of a period, None if it has no data.
+
+        Derived types such as heatdeg/cooldeg/growdeg sum to 0.0 instead of None without data."""
+        value_t = getattr(obs_period, aggregate_type).value_t
+        if value_t.value == 0 and not obs_period.has_data:
+            return weewx.units.ValueTuple(None, value_t.unit, value_t.group)
+        return value_t
     
     def covers_timespan(self, period):
         return period.timespan.start >= self.alltime_timespan.start and period.timespan.stop <= self.alltime_timespan.stop
