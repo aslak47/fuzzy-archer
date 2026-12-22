@@ -140,8 +140,8 @@ class BootstrapInstaller(setup.ExtensionInstaller):
                     'Bootstrap': {
                         'skin':'Bootstrap',
                         'enable':'true',
-                        'lang':'en',
-                        'HTML_ROOT':'Bootstrap'}}},
+                        'lang':'no',
+                        'HTML_ROOT':''}}},
             files=files)
 
         print("")
