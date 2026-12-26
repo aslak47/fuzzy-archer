@@ -9,11 +9,14 @@ const LiveCharts = (function () {
     const chartCore = PeriodChartCore;
     const VIEW = "live";
     const RENDER_DELAY_MS = 1000;
+    const SCROLL_RENDER_DELAY_MS = 100;
     const ROLL_INTERVAL_MS = 60000;
     const instances = {};   // chartId -> {chart, element, timestamp, hover, hovered, rendered}
     let state = null;
     let chartsConfig = null;
     let renderTimer = null;
+    let deferred = false;
+    let fullRender = false;
     let lastUpdateMs = 0;
 
     function zone() {
@@ -119,13 +122,19 @@ const LiveCharts = (function () {
                 element.id = "live_" + chartId + "Chart";
                 element.className = "chart liveChart";
                 element.setAttribute("data-chart-id", chartId);
-                let chart = echarts.init(element, CHART_THEME, {locale: typeof eChartsLocale !== "undefined" ? eChartsLocale : undefined});
+                let chart = echarts.init(element, CHART_THEME, chartInitOptions({locale: typeof eChartsLocale !== "undefined" ? eChartsLocale : undefined}));
                 let stamp = timestampDiv();
                 element.appendChild(stamp.outer);
-                entry = {chart: chart, element: element, timestamp: stamp.inner, hover: null, hovered: false, rendered: false};
+                entry = {chart: chart, element: element, timestamp: stamp.inner, hover: null, hovered: false, rendered: false,
+                    dirty: false};
                 instances[chartId] = entry;
                 bindMarkerHover(entry);
                 bindToolbox(entry);
+                observeVisibility(element, function (visible) {
+                    if (visible && entry.dirty) {
+                        scheduleRender(SCROLL_RENDER_DELAY_MS);
+                    }
+                });
             }
             parent.appendChild(entry.element);   // keeps the configured order
         }
@@ -137,13 +146,25 @@ const LiveCharts = (function () {
     }
 
     function render() {
+        DebugLog.time("liveRender", renderNow);
+    }
+
+    function renderNow() {
         renderTimer = null;
         if (state === null) {
             return;
         }
+        if (LiveStore.held()) {
+            // page hidden / server reload running: rendered once at LiveStore.release()
+            deferred = true;
+            return;
+        }
+        deferred = false;
+        let full = fullRender;
+        fullRender = false;
         let now = Date.now();
         core.prune(state, now);
-        let data = core.buildViewData(state, now, {offsetSeconds: offsetSeconds});
+        let data = null;
         let env = PeriodCharts.env(VIEW);
         let stamp = timestampText();
         for (let chartId of liveChartIds()) {
@@ -151,15 +172,29 @@ const LiveCharts = (function () {
             if (entry === undefined || entry.chart.isDisposed()) {
                 continue;
             }
+            // off-screen charts are drawn when scrolled into view; hidden (empty) charts are re-checked on
+            // every server load
+            if (!isInView(entry.element) && !(full && entry.element.classList.contains("d-none"))) {
+                entry.dirty = true;
+                continue;
+            }
+            entry.dirty = false;
+            if (data === null) {
+                data = DebugLog.time("liveData", function () {
+                    return core.buildViewData(state, now, {offsetSeconds: offsetSeconds});
+                });
+            }
             let chartConfig = chartsConfig.charts[chartId];
             try {
-                let built = chartCore.buildOption({
-                    view: VIEW,
-                    data: data,
-                    chartConfig: chartConfig,
-                    env: env,
-                    toolbox: entry.hovered,
-                    legendSelected: entry.rendered ? legendSelected(entry.chart) : undefined,
+                let built = DebugLog.time("chartBuild", function () {
+                    return chartCore.buildOption({
+                        view: VIEW,
+                        data: data,
+                        chartConfig: chartConfig,
+                        env: env,
+                        toolbox: entry.hovered,
+                        legendSelected: entry.rendered ? legendSelected(entry.chart) : undefined,
+                    });
                 });
                 let visible = chartCore.showEmpty(chartConfig, data, env) || chartCore.hasData(built.series);
                 entry.element.classList.toggle("d-none", !visible);
@@ -169,13 +204,17 @@ const LiveCharts = (function () {
                 if (entry.rendered) {
                     // keeps a toolbox zoom; series and y axes may change in number
                     built.option.animation = false;
-                    entry.chart.setOption(built.option, {replaceMerge: ["series", "yAxis"]});
+                    DebugLog.time("chartSetOption", function () {
+                        entry.chart.setOption(built.option, {replaceMerge: ["series", "yAxis"]});
+                    });
                 } else {
-                    entry.chart.resize();
-                    entry.chart.setOption(built.option, {notMerge: true});
+                    DebugLog.time("chartInit", function () {
+                        entry.chart.resize();
+                        entry.chart.setOption(built.option, {notMerge: true});
+                    });
                     entry.rendered = true;
                 }
-                chartCore.alignAxes(entry.chart, built);
+                DebugLog.time("chartAlign", function () { chartCore.alignAxes(entry.chart, built); });
                 entry.hover = built.hover;
                 entry.timestamp.textContent = stamp;
             } catch (err) {
@@ -185,9 +224,9 @@ const LiveCharts = (function () {
         }
     }
 
-    function scheduleRender() {
+    function scheduleRender(delayMs) {
         if (renderTimer === null) {
-            renderTimer = setTimeout(render, RENDER_DELAY_MS);
+            renderTimer = setTimeout(render, delayMs === undefined ? RENDER_DELAY_MS : delayMs);
         }
     }
 
@@ -204,14 +243,17 @@ const LiveCharts = (function () {
             state = null;
         }
         buildContainers();
+        fullRender = true;
         render();
     }
 
     LiveStore.subscribe(function (event) {
         if (event.type === "load") {
+            DebugLog.log("live", "load event");
+            lastUpdateMs = Math.max(lastUpdateMs, event.timestampMs || 0);
             reload();
-        } else if (event.changed && state !== null) {
-            lastUpdateMs = Math.max(lastUpdateMs, event.timestampMs);
+        } else if ((event.changed || deferred) && state !== null) {
+            lastUpdateMs = Math.max(lastUpdateMs, event.timestampMs || 0);
             scheduleRender();
         }
     });
@@ -222,7 +264,7 @@ const LiveCharts = (function () {
             return;
         }
         for (let chartId of Object.keys(instances)) {
-            resizeChartIfNeeded(instances[chartId].chart);
+            DebugLog.time("chartResize", function () { resizeChartIfNeeded(instances[chartId].chart); });
         }
     }
 
