@@ -29,12 +29,25 @@ let initialLoadFailures = 0;
 let pendingGaugeKeys = new Set();
 let gaugeUpdateScheduled = false;
 let lastGaugeUpdateAt = 0;
+// page hidden / resuming: MQTT values are buffered in pausedData instead of being applied
+let livePaused = false;
+let resumeInProgress = false;
+let pausedData = [];
+// server data was loaded while paused: finishResume() rebuilds the gauges
+let gaugesStale = false;
+let tsCheckPromise = null;
+let weewxReloadPromise = null;
+let reportReloadPromise = null;
 const TS_TIMEOUT_MS = 3000;
+// a request hanging after the page was in the background (dead connection) must not block all later reloads
+const DATA_TIMEOUT_MS = 30000;
 const TS_RETRY_MS = 15000;
 const RELOAD_RETRY_MS = 15000;
 const FORCED_CHECK_MIN_GAP_MS = 10000;
 const MAX_INITIAL_RETRY_MS = 300000;
 const GAUGE_UPDATE_MIN_GAP_MS = 500;
+const RESUME_MAX_WAIT_MS = 3000;
+const PAUSED_TRIM_EVERY = 500;
 
 /**
  * GET + JSON with timeout. Rejects with a descriptive Error on HTTP errors, network errors,
@@ -54,6 +67,13 @@ async function fetchJson(url, timeoutMs, cacheMode) {
         } catch (err) {
             throw new Error("Invalid JSON " + url + ": " + err.message);
         }
+    } catch (err) {
+        if (err && err.name === "AbortError") {
+            let timeout = new Error("timeout after " + timeoutMs + " ms " + url);
+            timeout.name = "AbortError";
+            throw timeout;
+        }
+        throw err;
     } finally {
         if (timer !== null) {
             clearTimeout(timer);
@@ -74,7 +94,7 @@ function dataStamp(data) {
 /** Loads weewxData.json once; retried with growing delay until it succeeds. */
 function initialLoad() {
     initialLoadTimer = null;
-    fetchJson(weewxDataUrl + Date.now()).then(initWeewxData).catch(function (err) {
+    fetchJson(weewxDataUrl + Date.now(), DATA_TIMEOUT_MS).then(initWeewxData).catch(function (err) {
         console.error("Loading weewxData.json failed:", err);
         let delay = Math.min(TS_RETRY_MS * Math.pow(2, initialLoadFailures++), MAX_INITIAL_RETRY_MS);
         initialLoadTimer = setTimeout(initialLoad, delay);
@@ -126,6 +146,8 @@ function initWeewxData(serverData) {
             });
 
             client.on("message", function (topic, payload) {
+                DebugLog.count("mqtt");
+                DebugLog.count("mqttBytes", payload ? payload.length : 0);
                 let jPayload = {};
                 let topicConfig = this.topics[topic];
                 if (topicConfig === undefined || topicConfig.type === undefined) {
@@ -153,6 +175,12 @@ function initWeewxData(serverData) {
                 } else {
                     timestamp = Date.now();
                 }
+                if (livePaused) {
+                    // page hidden or resuming: applied after the check for newer server data
+                    DebugLog.count("mqttBuffered");
+                    bufferPausedValue(timestamp, jPayload);
+                    return;
+                }
                 checkAsyncReload();
                 clearStaleLiveData();
                 liveData.push([timestamp, jPayload]);
@@ -172,6 +200,7 @@ initialLoad();
 
 // close MQTT connections when the page is left; reconnect if restored from the back/forward cache
 window.addEventListener("pagehide", function () {
+    pauseLive();
     for (let client of mqttClients) {
         client.end(true);
     }
@@ -181,12 +210,14 @@ window.addEventListener("pageshow", function (event) {
         for (let client of mqttClients) {
             client.reconnect();
         }
-        checkAsyncReload(true);
+        resumeLive();
     }
 });
 document.addEventListener("visibilitychange", function () {
-    if (!document.hidden) {
-        checkAsyncReload(true);
+    if (document.hidden) {
+        pauseLive();
+    } else {
+        resumeLive();
     }
 });
 window.addEventListener("online", function () {
@@ -195,10 +226,94 @@ window.addEventListener("online", function () {
         initialLoad();
         return;
     }
-    checkAsyncReload(true);
+    if (!livePaused) {
+        checkAsyncReload(true);
+    }
 });
+if (document.hidden) {
+    pauseLive();
+}
 
-setInterval(checkAsyncReload, 60000);
+setInterval(function () {
+    if (!livePaused) {
+        checkAsyncReload();
+    }
+}, 60000);
+
+/**
+ * Page hidden: MQTT values are only buffered, gauges and Live charts are not updated (LiveStore hold).
+ * Mobile browsers freeze hidden pages and deliver the queued MQTT messages at once when the page is shown.
+ */
+function pauseLive() {
+    if (livePaused) {
+        return;
+    }
+    livePaused = true;
+    DebugLog.log("live", "pause");
+    LiveStore.hold();
+}
+
+/**
+ * Page shown again: first loads newer server data (ts.json, then weewxData.json, at most
+ * RESUME_MAX_WAIT_MS), then applies the buffered MQTT values newer than that data, then redraws once.
+ */
+function resumeLive() {
+    if (!livePaused || resumeInProgress) {
+        return;
+    }
+    resumeInProgress = true;
+    let resumeStart = Date.now();
+    DebugLog.log("live", "resume: checking server data, " + pausedData.length + " MQTT values buffered");
+    let finished = false;
+    let finish = function () {
+        if (finished) {
+            return;
+        }
+        finished = true;
+        clearTimeout(timer);
+        resumeInProgress = false;
+        DebugLog.log("live", "resume: server check done after " + (Date.now() - resumeStart) + " ms");
+        DebugLog.time("finishResume", finishResume);
+    };
+    let timer = setTimeout(finish, RESUME_MAX_WAIT_MS);
+    checkAsyncReload(true).then(finish, finish);
+}
+
+function finishResume() {
+    if (!livePaused || document.hidden) {
+        return;   // hidden again meanwhile: the next visibilitychange resumes
+    }
+    let buffered = pausedData.filter(function (entry) { return entry[0] > lastGoodStamp; });
+    DebugLog.log("live", "resume: applying " + buffered.length + " of " + pausedData.length + " buffered MQTT values");
+    pausedData = [];
+    for (let entry of buffered) {
+        liveData.push(entry);
+        LiveStore.addPayload(entry[0], entry[1]);
+        lastMqttTimestamp = Math.max(lastMqttTimestamp, entry[0]);
+    }
+    clearStaleLiveData();
+    livePaused = false;
+    if (gaugesStale || buffered.length > 0) {
+        gaugesStale = false;
+        pendingGaugeKeys.clear();
+        if (weewxData !== undefined && typeof loadGauges === "function") {
+            DebugLog.time("loadGauges", loadGauges);
+        }
+    } else if (pendingGaugeKeys.size > 0) {
+        scheduleGaugeUpdate();
+    }
+    showLastUpdate();
+    DebugLog.time("liveRelease", LiveStore.release);
+}
+
+/** Buffers an MQTT value while paused, dropping values the server data or the Live window already left. */
+function bufferPausedValue(timestamp, jPayload) {
+    pausedData.push([timestamp, jPayload]);
+    if (pausedData.length % PAUSED_TRIM_EVERY === 0) {
+        let oldest = maxAgeHoursMS > 0 ? Math.max(lastGoodStamp, Date.now() - maxAgeHoursMS) : lastGoodStamp;
+        pausedData = pausedData.filter(function (entry) { return entry[0] > oldest; });
+    }
+}
 
 function updateGaugesAndCharts(timestamp, jPayload) {
     let keys = LiveStore.addPayload(timestamp, jPayload);
@@ -229,20 +344,43 @@ function scheduleGaugeUpdate() {
 
 function flushGaugeUpdate() {
     gaugeUpdateScheduled = false;
+    if (livePaused) {
+        return;   // finishResume() redraws the gauges
+    }
     lastGaugeUpdateAt = Date.now();
     let keys = Array.from(pendingGaugeKeys);
     pendingGaugeKeys.clear();
     if (keys.length > 0) {
-        updateGauges(keys);
-        updateWindRadar();
+        DebugLog.time("gauges", function () { updateGauges(keys); });
+        DebugLog.time("windRadar", updateWindRadar);
     }
 }
 
-/** Loads weewxData into the shared Live data (Live charts listen to it), then the gauges. */
+/**
+ * Loads weewxData plus the buffered MQTT values newer than it into the shared Live data with a single
+ * notification (the Live charts render once), then the gauges. While paused, finishResume() draws.
+ */
 function loadLiveData() {
-    LiveStore.load(weewxData);
+    DebugLog.log("live", "loading server data + " + liveData.length + " MQTT values");
+    clearStaleLiveData();
+    LiveStore.hold();
+    try {
+        DebugLog.time("liveStoreLoad", function () {
+            LiveStore.load(weewxData);
+            for (let entry of liveData) {
+                LiveStore.addPayload(entry[0], entry[1]);
+            }
+        });
+    } finally {
+        DebugLog.time("liveRelease", LiveStore.release);
+    }
+    if (livePaused) {
+        gaugesStale = true;
+        return;
+    }
+    pendingGaugeKeys.clear();
     if (typeof loadGauges === "function") {
-        loadGauges();
+        DebugLog.time("loadGauges", loadGauges);
     }
 }
 
@@ -307,21 +445,25 @@ function formatLuxon(timestamp, timezone, format) {
  * Never blocks rendering: one request at a time, 3 s timeout, failures only delay the next check
  * (60 s interval / next MQTT message, at the earliest TS_RETRY_MS later).
  * force: check even if the next record is not due yet (page shown again, back online).
+ * Returns a promise that always resolves, once the check and the reloads it started are done.
  */
 function checkAsyncReload(force) {
     if (weewxData === undefined || !archiveIntervalSeconds) {
-        return;
+        return Promise.resolve();
+    }
+    if (tsCheckInFlight) {
+        return tsCheckPromise;
     }
     let now = Date.now();
     log_debug(`async reload due in ${Math.round(archiveIntervalSeconds - (now - lastAsyncReloadTimestamp) / 1000)} seconds.`);
     let due = now - lastAsyncReloadTimestamp > archiveIntervalSeconds * 1000;
     if ((!due && !(force === true && now - lastTsCheckAt >= FORCED_CHECK_MIN_GAP_MS))
-            || tsCheckInFlight || now - tsCheckFailedAt < TS_RETRY_MS) {
-        return;
+        || now - tsCheckFailedAt < TS_RETRY_MS) {
+        return weewxReloadPromise || Promise.resolve();
     }
     tsCheckInFlight = true;
     lastTsCheckAt = now;
-    fetchJson(tsJsonUrl + Date.now(), TS_TIMEOUT_MS).then(function (serverData) {
+    tsCheckPromise = fetchJson(tsJsonUrl + Date.now(), TS_TIMEOUT_MS).then(function (serverData) {
         let stamp = Number.parseInt(serverData && serverData.lastGoodStamp) * 1000;
         if (stamp > announcedStamp) {
             announcedStamp = stamp;
@@ -331,25 +473,31 @@ function checkAsyncReload(force) {
             reloadFailures = 0;
             clearTimeout(reloadRetryTimer);
             reloadRetryTimer = null;
-            reloadPending();
+            return reloadPending();
         }
+        return weewxReloadPromise;
     }).catch(function (err) {
         tsCheckFailedAt = Date.now();
         let reason = err && err.name === "AbortError" ? `timeout after ${TS_TIMEOUT_MS} ms` : (err && err.message ? err.message : err);
+        DebugLog.log("net", "ts.json check failed: " + reason);
         console.warn("ts.json check failed, retrying later:", reason);
     }).finally(function () {
         tsCheckInFlight = false;
+        tsCheckPromise = null;
     });
+    return tsCheckPromise;
 }
 
-/** Reloads every file that is older than the record announced by ts.json. */
+/** Reloads every file that is older than the record announced by ts.json; resolves when both are done. */
 function reloadPending() {
+    let reloads = [];
     if (lastGoodStamp < announcedStamp) {
-        reloadWeewxData();
+        reloads.push(reloadWeewxData());
     }
     if (reportStamp < announcedStamp) {
-        reloadReportData();
+        reloads.push(reloadReportData());
     }
+    return Promise.all(reloads);
 }
 
 /**
@@ -373,12 +521,15 @@ function afterReload() {
     }
 }
 
+/** Reloads weewxData.json; the returned promise always resolves (after the data was applied). */
 function reloadWeewxData() {
     if (weewxReloadInFlight) {
-        return;
+        return weewxReloadPromise;
     }
     weewxReloadInFlight = true;
-    fetchJson(weewxDataUrl + Date.now()).then(function (serverData) {
+    let fetchStart = Date.now();
+    weewxReloadPromise = fetchJson(weewxDataUrl + Date.now(), DATA_TIMEOUT_MS).then(function (serverData) {
+        DebugLog.log("net", "weewxData.json loaded in " + (Date.now() - fetchStart) + " ms");
         // without a stamp (older server) the file is taken as the announced record
         let stamp = dataStamp(serverData) || announcedStamp;
         if (stamp <= lastGoodStamp) {
@@ -388,22 +539,25 @@ function reloadWeewxData() {
         weewxData = serverData;
         lastGoodStamp = stamp;
         loadLiveData();
-        appendLiveData();
         showLastUpdate();
     }).catch(function (err) {
+        DebugLog.log("net", "weewxData.json reload failed: " + (err && err.message ? err.message : err));
         console.warn("Reloading weewxData.json failed:", err);
     }).finally(function () {
         weewxReloadInFlight = false;
+        weewxReloadPromise = null;
         afterReload();
     });
+    return weewxReloadPromise;
 }
 
+/** Reloads reportData.json; the returned promise always resolves. */
 function reloadReportData() {
     if (reportReloadInFlight) {
-        return;
+        return reportReloadPromise;
     }
     reportReloadInFlight = true;
-    fetchJson(stationInfoDataUrl + Date.now()).then(function (reportData) {
+    reportReloadPromise = fetchJson(stationInfoDataUrl + Date.now(), DATA_TIMEOUT_MS).then(function (reportData) {
         let stamp = dataStamp(reportData) || announcedStamp;
         if (stamp <= reportStamp) {
             log_debug("reportData.json is not newer than the loaded data, retrying later");
@@ -417,22 +571,18 @@ function reloadReportData() {
             refreshStationInfoRows();
         }
     }).catch(function (err) {
+        DebugLog.log("net", "reportData.json reload failed: " + (err && err.message ? err.message : err));
         console.warn("Reloading reportData.json failed:", err);
     }).finally(function () {
         reportReloadInFlight = false;
+        reportReloadPromise = null;
         afterReload();
     });
+    return reportReloadPromise;
 }
-function appendLiveData() {
-    clearStaleLiveData();
-    for (let dataItem of liveData) {
-        updateGaugesAndCharts(dataItem[0], dataItem[1]);
-    }
-}
-
 function log_debug(message) {
     if (weewxData !== undefined && weewxData.config !== undefined && weewxData.config.debug_front_end !== undefined
-            && "true" === String(weewxData.config.debug_front_end).toLowerCase()) {
+        && "true" === String(weewxData.config.debug_front_end).toLowerCase()) {
         console.log(message);
     }
 }

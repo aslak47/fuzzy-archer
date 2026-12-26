@@ -621,12 +621,29 @@ interval
 types). Gauges show the newest MQTT value (else the last record, `stuckNeedleEnabled`) and a heat map
 of the window's records, aggregated by `aggregateInterval` (s, UTC grid) / `aggregateType` if set; the
 wind radar uses the archive records. Aggregated series are bucketed in the browser on the station-local wall-clock grid of their
-resolution; buckets reaching into the running interval are provisional. Statistics (legend, avg mark
+resolution; buckets ending after the server data (running or containing MQTT values) and native records
+built from MQTT values are provisional. Statistics (legend, avg mark
 line) are computed over the window; min/max mark points show one pair per calendar day inside the
 window (markers left of the axis are dropped, not clamped) and today's pair follows MQTT values. The
-window rolls with the newest value or the current time; charts are redrawn at most once per second.
+window rolls with the newest value or the current time; a chart with bars ends at the end of the
+running bar interval instead (same window length), so the provisional bar is shown completely. Charts
+are redrawn at most once per second. Charts and gauges off screen are not redrawn; they are brought up
+to date when scrolled into view (charts hidden for lack of data are re-checked on every server load).
+Chart and gauge canvases use at most device pixel ratio 2. A canvas whose context the browser dropped
+and restored (`contextrestored`) is repainted at once; a gauge that fails to build is skipped without
+affecting the other gauges. A highlight of a line series whose view a re-render removed (axis pointer
+of a touch) is ignored instead of throwing inside ECharts.
 The tooltip header shows the record end time for native series and the interval for aggregated
 series. The zoom toolbox appears while the pointer is over a chart.
+
+Diagnostics (`js/debuglog.js`): `?debug=1` in the page URL enables a debug mode for this browser
+(kept in localStorage until `?debug=0`). It logs main-thread stalls of the visible page (`STALL`),
+gaps without painted frames while visible (`NOFRAME`; without `STALL` the browser did not present
+frames although scripts kept running), long
+(animation) frames with script attribution where supported, render / gauge / reload timings, MQTT
+message counts, pause/resume, canvas context loss / restore, gauge rebuilds and build errors, heap
+size, DOM size and errors with their top stack frames into a ring buffer in localStorage, so
+the log survives a frozen or killed tab. A "Debug" button shows the log with Copy / Share / Clear.
 
 UI texts (tab labels, `Current`, `Today`, `rolling`, state messages) are `[Texts]` keys of the
 language files rendered into `index.html`; languages without them fall back to the English key.

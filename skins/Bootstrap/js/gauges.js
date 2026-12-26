@@ -12,105 +12,128 @@ function loadGauges() {
         document.getElementById("mainPanel").setAttribute("class", "col-12 mt-1");
         return;
     }
+    DebugLog.log("gauges", "rebuild");
     for (let gaugeId of Object.keys(weewxData.gauges)) {
-        let documentGaugeId = gaugeId + "Gauge";
-
-        if (gauges[documentGaugeId] !== undefined) {
-            gauges[documentGaugeId].dispose();
-            gauges[documentGaugeId] = undefined;
-        }
-
-        let gaugeElement = document.getElementById(documentGaugeId);
-        if (gaugeElement === null || gaugeElement === undefined) {
-            continue;
-        }
-        let gauge = echarts.init(gaugeElement, CHART_THEME, {
-            locale: eChartsLocale
-        });
-        gauge.weewxData = weewxData.gauges[gaugeId];
-        gauge.weewxData.observationType = gaugeId;
-        gauge.weewxData.dataset = {
-            weewxColumn: gaugeId
-        };
-        gauge.weewxData.dataset.data = getGaugeSeries(gauge.weewxData);
-        gauges[documentGaugeId] = gauge;
-        let colors = [];
-        let gaugePitchPrecision = gauge.weewxData["gauge_pitch_precision"] === undefined ? 1 : gauge.weewxData["gauge_pitch_precision"];
-        let minvalue = gauge.weewxData.minvalue;
-        let maxvalue = gauge.weewxData.maxvalue;
-        let splitnumber = gauge.weewxData.splitnumber;
-        let gaugeName = gauge.weewxData.gaugeName === undefined ? weewxData.labels.Generic[gaugeId] : gauge.weewxData.gaugeName;
-        let axisTickSplitNumber = 5;
-        gauge.weewxData.heatMapEnabled = parseBooleanDefaultTrue(gauge.weewxData.heatMapEnabled);
-        gauge.weewxData.stuckNeedleEnabled = parseBooleanDefaultTrue(gauge.weewxData.stuckNeedleEnabled);
-        if (gauge.weewxData.obs_group === "group_direction") {
-            minvalue = 0;
-            maxvalue = 360;
-            splitnumber = 4;
-            axisTickSplitNumber = 4;
-            colors = [[0.25, gauge.weewxData.lineColorN], [0.5, gauge.weewxData.lineColorS], [0.75, gauge.weewxData.lineColorS], [1, gauge.weewxData.lineColorN]];
-            gauge.weewxData.directionValuesEnabled = parseBooleanDefaultFalse(gauge.weewxData.directionValuesEnabled);
-        } else {
-            let lineColors = Array.isArray(gauge.weewxData.lineColor) ? gauge.weewxData.lineColor : [gauge.weewxData.lineColor];
-            let lineColorUntilValues = Array.isArray(gauge.weewxData.lineColorUntil) ? gauge.weewxData.lineColorUntil : [gauge.weewxData.lineColorUntil];
-            let range = maxvalue - minvalue;
-            for (let i = 0; i < lineColors.length; i++) {
-                let untilValue = lineColorUntilValues[i].toLowerCase();
-                if (isNaN(untilValue)) {
-                    if (untilValue === 'maxvalue') {
-                        untilValue = maxvalue;
-                    } else if (untilValue === 'minvalue') {
-                        untilValue = minvalue;
-                    } else {
-                        console.log("Invalid value: " + untilValue);
-                        untilValue = maxvalue;
-                    }
-                } else {
-                    untilValue = untilValue;
-                }
-                colors.push([(untilValue - minvalue) / range, lineColors[i]]);
+        try {
+            loadGauge(gaugeId);
+        } catch (err) {
+            // one broken gauge must not leave the remaining gauges and the wind radar unbuilt
+            console.warn("Could not build gauge " + gaugeId + ":", err);
+            DebugLog.log("ERROR", "gauge " + gaugeId + ": " + (err && err.message ? err.message : err));
+            let element = document.getElementById(gaugeId + "Gauge");
+            let broken = element !== null ? echarts.getInstanceByDom(element) : undefined;
+            if (broken !== undefined) {
+                broken.dispose();   // an instance without option would break updateGauges (getOption() undefined)
             }
+            gauges[gaugeId + "Gauge"] = undefined;
         }
-        let gaugeOption = getGaugeOption(gaugeName, minvalue, maxvalue, splitnumber, axisTickSplitNumber, colors, weewxData.units.Labels[gauge.weewxData.target_unit], gauge.weewxData);
-        if (gauge.weewxData.obs_group === "group_direction") {
-            gauge.isCircular = true;
-            gaugeOption.series[0].startAngle = 90;
-            gaugeOption.series[0].endAngle = -270;
-            if (gaugeOption.series[1] !== undefined) {
-                gaugeOption.series[1].startAngle = 90;
-                gaugeOption.series[1].endAngle = -270;
-            }
-            gaugeOption.series[0].axisLabel.distance = 10;
-            gaugeOption.series[0].axisLabel.fontSize = remPx(gauge.weewxData.labelFontSize, 12);
-            gaugeOption.series[0].axisLabel.fontWeight = 'bold';
-            gaugeOption.series[0].axisLabel.formatter = function (value) {
-                if (value === 0)
-                    return weewxData.labels.hemispheres === undefined ? "N" : weewxData.labels.hemispheres[0];
-                if (value === 90)
-                    return weewxData.labels.hemispheres === undefined ? "E" : weewxData.labels.hemispheres[2];
-                if (value === 180)
-                    return weewxData.labels.hemispheres === undefined ? "S" : weewxData.labels.hemispheres[1];
-                if (value === 270)
-                    return weewxData.labels.hemispheres === undefined ? "W" : weewxData.labels.hemispheres[3];
-            };
-            gaugeOption.series[0].title.offsetCenter = ['0', '-25%'];
-            gaugeOption.series[0].detail.offsetCenter = ['0', '30%'];
-            if (gauge.weewxData.directionValuesEnabled) {
-                gaugeOption.series[0].detail.formatter = function (value) {
-                    let ordinals = weewxData.units.Ordinates.directions === undefined ? ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW', 'N/A'] : weewxData.units.Ordinates.directions;
-                    if (isNaN(value)) {
-                        return ordinals[-1];
-                    }
-                    let sectorSize = 360.0 / ((ordinals.length) - 1);
-                    let degree = (value + sectorSize / 2.0) % 360.0;
-                    let sector = Math.floor(degree / sectorSize);
-                    return ordinals[sector];
-                };
-            }
-        }
-        gauge.setOption(gaugeOption);
     }
     loadWindRadar();
+}
+
+function loadGauge(gaugeId) {
+    let documentGaugeId = gaugeId + "Gauge";
+
+    if (gauges[documentGaugeId] !== undefined) {
+        gauges[documentGaugeId].dispose();
+        gauges[documentGaugeId] = undefined;
+    }
+
+    let gaugeElement = document.getElementById(documentGaugeId);
+    if (gaugeElement === null || gaugeElement === undefined) {
+        return;
+    }
+    let gauge = echarts.init(gaugeElement, CHART_THEME, chartInitOptions({
+        locale: eChartsLocale
+    }));
+    gauge.weewxData = weewxData.gauges[gaugeId];
+    gauge.weewxData.observationType = gaugeId;
+    gauge.weewxData.dataset = {
+        weewxColumn: gaugeId
+    };
+    gauge.weewxData.dataset.data = getGaugeSeries(gauge.weewxData);
+    gauges[documentGaugeId] = gauge;
+    observeVisibility(gaugeElement, function (visible) {
+        let current = gauges[documentGaugeId];
+        if (visible && current !== undefined && current.stale) {
+            updateGauges(gaugeUpdateKeys(current));
+        }
+    });
+    let colors = [];
+    let gaugePitchPrecision = gauge.weewxData["gauge_pitch_precision"] === undefined ? 1 : gauge.weewxData["gauge_pitch_precision"];
+    let minvalue = gauge.weewxData.minvalue;
+    let maxvalue = gauge.weewxData.maxvalue;
+    let splitnumber = gauge.weewxData.splitnumber;
+    let gaugeName = gauge.weewxData.gaugeName === undefined ? weewxData.labels.Generic[gaugeId] : gauge.weewxData.gaugeName;
+    let axisTickSplitNumber = 5;
+    gauge.weewxData.heatMapEnabled = parseBooleanDefaultTrue(gauge.weewxData.heatMapEnabled);
+    gauge.weewxData.stuckNeedleEnabled = parseBooleanDefaultTrue(gauge.weewxData.stuckNeedleEnabled);
+    if (gauge.weewxData.obs_group === "group_direction") {
+        minvalue = 0;
+        maxvalue = 360;
+        splitnumber = 4;
+        axisTickSplitNumber = 4;
+        colors = [[0.25, gauge.weewxData.lineColorN], [0.5, gauge.weewxData.lineColorS], [0.75, gauge.weewxData.lineColorS], [1, gauge.weewxData.lineColorN]];
+        gauge.weewxData.directionValuesEnabled = parseBooleanDefaultFalse(gauge.weewxData.directionValuesEnabled);
+    } else {
+        let lineColors = Array.isArray(gauge.weewxData.lineColor) ? gauge.weewxData.lineColor : [gauge.weewxData.lineColor];
+        let lineColorUntilValues = Array.isArray(gauge.weewxData.lineColorUntil) ? gauge.weewxData.lineColorUntil : [gauge.weewxData.lineColorUntil];
+        let range = maxvalue - minvalue;
+        for (let i = 0; i < lineColors.length; i++) {
+            let untilValue = lineColorUntilValues[i].toLowerCase();
+            if (isNaN(untilValue)) {
+                if (untilValue === 'maxvalue') {
+                    untilValue = maxvalue;
+                } else if (untilValue === 'minvalue') {
+                    untilValue = minvalue;
+                } else {
+                    console.log("Invalid value: " + untilValue);
+                    untilValue = maxvalue;
+                }
+            } else {
+                untilValue = untilValue;
+            }
+            colors.push([(untilValue - minvalue) / range, lineColors[i]]);
+        }
+    }
+    let gaugeOption = getGaugeOption(gaugeName, minvalue, maxvalue, splitnumber, axisTickSplitNumber, colors, weewxData.units.Labels[gauge.weewxData.target_unit], gauge.weewxData);
+    if (gauge.weewxData.obs_group === "group_direction") {
+        gauge.isCircular = true;
+        gaugeOption.series[0].startAngle = 90;
+        gaugeOption.series[0].endAngle = -270;
+        if (gaugeOption.series[1] !== undefined) {
+            gaugeOption.series[1].startAngle = 90;
+            gaugeOption.series[1].endAngle = -270;
+        }
+        gaugeOption.series[0].axisLabel.distance = 10;
+        gaugeOption.series[0].axisLabel.fontSize = remPx(gauge.weewxData.labelFontSize, 12);
+        gaugeOption.series[0].axisLabel.fontWeight = 'bold';
+        gaugeOption.series[0].axisLabel.formatter = function (value) {
+            if (value === 0)
+                return weewxData.labels.hemispheres === undefined ? "N" : weewxData.labels.hemispheres[0];
+            if (value === 90)
+                return weewxData.labels.hemispheres === undefined ? "E" : weewxData.labels.hemispheres[2];
+            if (value === 180)
+                return weewxData.labels.hemispheres === undefined ? "S" : weewxData.labels.hemispheres[1];
+            if (value === 270)
+                return weewxData.labels.hemispheres === undefined ? "W" : weewxData.labels.hemispheres[3];
+        };
+        gaugeOption.series[0].title.offsetCenter = ['0', '-25%'];
+        gaugeOption.series[0].detail.offsetCenter = ['0', '30%'];
+        if (gauge.weewxData.directionValuesEnabled) {
+            gaugeOption.series[0].detail.formatter = function (value) {
+                let ordinals = weewxData.units.Ordinates.directions === undefined ? ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW', 'N/A'] : weewxData.units.Ordinates.directions;
+                if (isNaN(value)) {
+                    return ordinals[-1];
+                }
+                let sectorSize = 360.0 / ((ordinals.length) - 1);
+                let degree = (value + sectorSize / 2.0) % 360.0;
+                let sector = Math.floor(degree / sectorSize);
+                return ordinals[sector];
+            };
+        }
+    }
+    gauge.setOption(gaugeOption);
 }
 
 /** Display value (target_unit of the gauge) of a database value of the gauge's Live observation. */
@@ -132,13 +155,21 @@ function getGaugeSeries(gaugeConfig) {
     });
 }
 
-/** Updates the gauges of the given Live observations: heat map and needle (newest MQTT value). */
+/**
+ * Updates the gauges of the given Live observations: heat map and needle (newest MQTT value).
+ * Gauges off screen are only marked stale and updated when they are scrolled into view.
+ */
 function updateGauges(keys) {
     for (let gaugeId of Object.keys(gauges)) {
         let gauge = gauges[gaugeId];
         if (gauge === undefined || gauge === null || keys.indexOf(gauge.weewxData.observation) < 0) {
             continue;
         }
+        if (!isInView(gauge.getDom())) {
+            gauge.stale = true;
+            continue;
+        }
+        gauge.stale = false;
         let value = toGaugeUnit(gauge.weewxData, LiveStore.latest(gauge.weewxData.observation));
         if (value === null) {
             continue;
@@ -156,13 +187,23 @@ function updateGauges(keys) {
     // follows the speed until the next gust value arrives
     let speedGauge = gauges.windSpeedGauge;
     let gustGauge = gauges.windGustGauge;
-    if (speedGauge !== undefined && gustGauge !== undefined && keys.indexOf(speedGauge.weewxData.observation) >= 0) {
-        let speed = speedGauge.getOption().series[0].data[0].value;
+    if (speedGauge !== undefined && gustGauge !== undefined && keys.indexOf(speedGauge.weewxData.observation) >= 0
+        && isInView(gustGauge.getDom())) {
+        let speed = toGaugeUnit(speedGauge.weewxData, LiveStore.latest(speedGauge.weewxData.observation));
         let gust = gustGauge.getOption().series[0].data[0].value;
-        if (Number.isFinite(Number(speed)) && (gust === null || gust === undefined || !Number.isFinite(Number(gust)) || Number(speed) > Number(gust))) {
-            updateGaugeValue(Number(speed), gustGauge);
+        if (speed !== null && (gust === null || gust === undefined || !Number.isFinite(Number(gust)) || speed > Number(gust))) {
+            updateGaugeValue(speed, gustGauge);
         }
     }
+}
+
+/** Keys that bring an off-screen gauge up to date (the gust needle also follows the wind speed). */
+function gaugeUpdateKeys(gauge) {
+    let keys = [gauge.weewxData.observation];
+    if (gauge === gauges.windGustGauge && gauges.windSpeedGauge !== undefined) {
+        keys.push(gauges.windSpeedGauge.weewxData.observation);
+    }
+    return keys;
 }
 
 function updateGaugeValue(newValue, gauge) {
@@ -216,7 +257,7 @@ function loadWindRadar() {
     }
 
     if (windRadarChart === undefined) {
-        windRadarChart = echarts.init(element, CHART_THEME, {locale: eChartsLocale});
+        windRadarChart = echarts.init(element, CHART_THEME, chartInitOptions({locale: eChartsLocale}));
         windRadarTooltip = document.createElement("div");
         windRadarTooltip.className = "windRadarTooltip";
         windRadarTooltip.setAttribute("role", "tooltip");
@@ -384,10 +425,15 @@ function parseBooleanDefaultFalse(value) {
 }
 
 function parseBoolean(value, defaultValue) {
+    // loadGauge() stores the parsed result back into the config, so a rebuild sees a boolean
+    if (typeof value === "boolean") {
+        return value;
+    }
     if (value !== undefined && value !== null) {
-        if (value.toLowerCase() === "false") {
+        let text = String(value).toLowerCase();
+        if (text === "false") {
             return false;
-        } else if (value.toLowerCase() === "true") {
+        } else if (text === "true") {
             return true;
         }
     }
@@ -521,12 +567,14 @@ function getGaugeOption(name, min, max, splitNumber, axisTickSplitNumber, lineCo
     return option;
 }
 onWindowResize(function () {
-    for (let gaugeId of Object.keys(gauges)) {
-        resizeChartIfNeeded(gauges[gaugeId]);
-    }
-    if (resizeChartIfNeeded(windRadarChart)) {
-        updateWindRadar();
-    }
+    DebugLog.time("gaugeResize", function () {
+        for (let gaugeId of Object.keys(gauges)) {
+            resizeChartIfNeeded(gauges[gaugeId]);
+        }
+        if (resizeChartIfNeeded(windRadarChart)) {
+            updateWindRadar();
+        }
+    });
 });
 
 function getHeatColor(max, min, splitNumber, axisTickSplitNumber, data) {
